@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Synology DSM 7.4 (AD) + Kubuntu 26.04 LTS Kliens Automatizált Telepítő Szkript
+# Synology DSM 7.4 (AD) + Kubuntu 26.04 LTS Kliens Automatizált Telepítő Szkript (v2)
 # Funkciók:
 #   - Chrony NTP szinkronizáció a Synology NAS-hoz
 #   - Tartományba léptetés (realmd / SSSD / adcli)
 #   - Kerberos (FILE ccache) beállítása
 #   - Finomhangolt SSSD konfiguráció (displayName GECOS, GPO permissive, dyndns, cache)
+#   - AD csoport alapú helyi sudo jogosultság (/etc/sudoers.d/ad-admins)
 #   - pam_mount konfiguráció (Saját Home kvótával + Közös + Csoport-specifikus megosztások)
 #   - XDG alapértelmezett mappák átirányítása a kvótázott NAS tárhelyre
+#   - Kliens oldali UFW tűzfal (Admin SSH engedélyezése, minden más bejövő tiltása)
+#   - Automatikus biztonsági frissítések (unattended-upgrades) és journald naplóméret-korlát
 # ==============================================================================
 
 set -euo pipefail
@@ -18,6 +21,13 @@ AD_REALM="TARTOMANY.LOCAL"
 NAS_FQDN="nas.tartomany.local"
 NAS_IP="192.168.10.10"
 AD_ADMIN_USER="Administrator"
+
+# Rendszergazdai menedzsment IP-cím (erről engedélyezi az UFW az SSH elérést)
+ADMIN_MGMT_IP="192.168.10.5"
+
+# AD csoport neve, amelynek tagjai helyi rendszergazdai (sudo) jogot kapnak a Kubuntu gépen
+# (Szóköz nélküli csoportnév ajánlott, pl. "linux_admins")
+SUDO_AD_GROUP="linux_admins"
 
 # SSSD gyorsítótár időkorlátok (másodpercben)
 MEMCACHE_TIMEOUT=300
@@ -34,6 +44,9 @@ ENABLE_XDG_REDIRECT=true
 # Angol Kubuntu esetén: ("Documents" "Downloads" "Pictures" "Videos" "Music")
 XDG_DIRS=("Dokumentumok" "Letöltések" "Képek" "Videók" "Zenék")
 
+# Rendszernaplók (journald) maximális lemezfoglalása
+JOURNAL_MAX_SIZE="500M"
+
 # --- SZÍNEK ÉS SEGÉDFÜGGVÉNYEK ---
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -49,7 +62,7 @@ if [[ $EUID -ne 0 ]]; then
    log_error "Ezt a szkriptet root jogosultsággal kell futtatni! Használd: sudo bash $0"
 fi
 
-log_info "Kubuntu 26.04 LTS -> Synology AD ($AD_REALM) telepítés indítása..."
+log_info "Kubuntu 26.04 LTS -> Synology AD ($AD_REALM) v2 telepítés indítása..."
 
 # --- 2. DNS ÉS HÁLÓZATI ELŐELLENŐRZÉS ---
 log_info "DNS feloldás ellenőrzése ($NAS_FQDN -> $NAS_IP)..."
@@ -69,7 +82,7 @@ echo "krb5-config krb5-config/kerberos_servers string $NAS_FQDN" | debconf-set-s
 echo "krb5-config krb5-config/admin_server string $NAS_FQDN" | debconf-set-selections
 
 apt-get update -qq
-apt-get install -y -qq     chrony realmd sssd sssd-tools libnss-sss libpam-sss adcli     samba-common-bin oddjob oddjob-mkhomedir packagekit     krb5-user libpam-mount cifs-utils keyutils dnsutils
+apt-get install -y -qq     chrony realmd sssd sssd-tools libnss-sss libpam-sss adcli     samba-common-bin oddjob oddjob-mkhomedir packagekit     krb5-user libpam-mount cifs-utils keyutils dnsutils     ufw unattended-upgrades
 
 # --- 4. CHRONY IDŐSZINKRONIZÁCIÓ BEÁLLÍTÁSA ---
 log_info "Chrony NTP szinkronizáció beállítása a Synology NAS-hoz ($NAS_IP)..."
@@ -129,7 +142,7 @@ cat << EOF > /etc/sssd/sssd.conf
 [sssd]
 domains = ${AD_DOMAIN}
 config_file_version = 2
-services = nss, pam, ssh, sudo
+services = nss, pam, ssh
 
 [nss]
 memcache_timeout = ${MEMCACHE_TIMEOUT}
@@ -142,7 +155,7 @@ id_provider = ad
 auth_provider = ad
 access_provider = ad
 chpass_provider = ad
-sudo_provider = ad
+sudo_provider = none
 
 # Linux kliens név- és displayName (GECOS) beállítások
 use_fully_qualified_names = False
@@ -258,8 +271,50 @@ EOF
     chmod +x /etc/profile.d/nas-xdg-dirs.sh
 fi
 
+# --- 12. AD CSOPORT ALAPÚ SUDO JOGOSULTSÁGOK BEÁLLÍTÁSA ---
+log_info "Sudo jogosultságok beállítása az AD csoport számára ($SUDO_AD_GROUP)..."
+SUDOERS_FILE="/etc/sudoers.d/ad-admins"
+ESCAPED_SUDO_GROUP="${SUDO_AD_GROUP// /\ }"
+
+cat << EOF > "$SUDOERS_FILE"
+# Synology AD rendszergazdai csoport helyi sudo jogosultsága
+%${ESCAPED_SUDO_GROUP} ALL=(ALL:ALL) ALL
+EOF
+
+chmod 440 "$SUDOERS_FILE"
+
+if ! visudo -cf "$SUDOERS_FILE" > /dev/null 2>&1; then
+    rm -f "$SUDOERS_FILE"
+    log_error "Szintaktikai hiba a $SUDOERS_FILE fájlban! A fájl törölve."
+fi
+
+# --- 13. KLIENS OLDALI UFW TŰZFAL BEÁLLÍTÁSA ---
+log_info "Kliens oldali UFW tűzfal konfigurálása (Admin SSH: $ADMIN_MGMT_IP)..."
+ufw --force reset > /dev/null
+ufw default deny incoming > /dev/null
+ufw default allow outgoing > /dev/null
+ufw allow from "$ADMIN_MGMT_IP" to any port 22 proto tcp comment 'Admin SSH hozzaferes' > /dev/null
+ufw logging low > /dev/null
+ufw --force enable > /dev/null
+
+# --- 14. AUTOMATIKUS BIZTONSÁGI FRISSÍTÉSEK ÉS NAPLÓMÉRET-KORLÁT ---
+log_info "Automatikus biztonsági frissítések és journald naplóméret-korlát ($JOURNAL_MAX_SIZE) beállítása..."
+cat << 'EOF' > /etc/apt/apt.conf.d/20auto-upgrades
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+
+mkdir -p /etc/systemd/journald.conf.d
+cat << EOF > /etc/systemd/journald.conf.d/size-limit.conf
+[Journal]
+SystemMaxUse=${JOURNAL_MAX_SIZE}
+EOF
+systemctl restart systemd-journald
+
 log_info "=================================================================="
-log_info "A telepítés és konfiguráció sikeresen befejeződött!"
+log_info "A v2 telepítés és konfiguráció sikeresen befejeződött!"
 log_info "Indítsd újra a gépet (sudo reboot), majd lépj be egy AD fiókkal."
-log_info "Ellenőrzés belépés után: chronyc tracking && klist && df -h ~/Sajat_Tarhely"
+log_info "Ellenőrzés belépés után:"
+log_info "  chronyc tracking && klist && df -h ~/Sajat_Tarhely && sudo ufw status"
 log_info "=================================================================="
